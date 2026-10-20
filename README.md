@@ -1,5 +1,9 @@
 # pdx-logs
 
+> Part of **[pdx-toolkit](https://github.com/mikejaklitsch/pdx-toolkit)**, developer tooling and AI-agent integration for *Europa Universalis V* modding.
+>
+> **In plain English:** stitches rotated logs together, scopes them to the current session, groups repeats, and ranks them by how actionable they are.
+
 Log analyzer for Europa Universalis 5, and for other Clausewitz/Jomini titles that use the `[HH:MM:SS][source]:` log format. EU5 error logs rotate at about 1MB into `error.1.log` through `error.5.log`, mix multiple play sessions, and bury real mod-breaking errors in engine noise. pdx-logs stitches the full rotation set into one chronological stream, scopes it to the current game session, groups repeated errors into patterns, and reports them ranked by how actionable they are.
 
 ## Install

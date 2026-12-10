@@ -67,3 +67,60 @@ def test_keys_json_and_selector(tmp_path, monkeypatch, capsys):
     data = json.loads(capsys.readouterr().out)
     assert list(data["exports"]) == ["unset_vars"]
     assert [e["name"] for e in data["exports"]["unset_vars"]] == ["fe_su", "fe_wealth_estate"]
+
+
+def test_repeated_warning_lists_are_counted(tmp_path):
+    line = ("[10:00:0{}][jomini_effect.cpp:1165]: Variable 'gone' is used but is never set. "
+            "Setting it in an unused scripted trigger or effect does not count")
+    (tmp_path / "error.log").write_text("\n".join(line.format(i) for i in range(4)) + "\n", encoding="utf-8")
+    _, paths = cli.resolve_log_set(tmp_path, "error")
+    messages, _, _ = cli.parse_files(paths)
+    assert cli.warning_list_repeats(cli.normalize_messages(messages)) == 4
+
+
+def test_lost_start_needs_a_late_first_line_and_no_older_session(tmp_path):
+    log = tmp_path / "error.log"
+    log.write_text("[10:05:00][x.cpp:1]: late\n", encoding="utf-8")
+    launch = 10 * 3600
+    assert cli.lost_start([log], [], launch) == 10 * 3600 + 300
+    # A kept file from an older session: nothing of this session was deleted
+    assert cli.lost_start([log], [tmp_path / "error.1.log"], launch) is None
+    log.write_text("[10:00:20][x.cpp:1]: early\n", encoding="utf-8")
+    assert cli.lost_start([log], [], launch) is None
+
+
+def test_no_line_is_dropped(tmp_path):
+    lines = (["orphan line before any message", ""]
+             + ["[10:00:00][x.cpp:1]: head"] + [f"continuation {i}" for i in range(20)]
+             + ["[10:00:01][pdx_persistent_reader.cpp:289]: Error: \"Failed to read key reference: : , near line: 3"]
+             + ["Failed to read key reference: : , near line: 3"] * 5
+             + ["[10:00:02][jomini_script_system.cpp:256]: Script system error!",
+                "  Error: has_policy trigger [ Invalid database object 'x_policy' ]",
+                "  Script location: common/a.txt:83", ""])
+    (tmp_path / "error.log").write_text("\n".join(lines) + "\n", encoding="utf-8")
+    stats = cli.new_line_stats()
+    messages, read, _ = cli.parse_files([tmp_path / "error.log"], stats=stats)
+    assert read == len(lines)
+    assert stats["messages"] + stats["blank"] + stats["pre_session"] + stats["filtered"] == read
+    head = next(m for m in messages if m["raw_message"].startswith("head"))
+    assert len(head["continuation"]) == 20
+    assert messages[0]["source"] == "untimestamped"
+    assert "MISSING" not in cli.line_accounting(stats)
+
+
+def test_masked_groups_list_their_values(tmp_path):
+    line = "[10:00:00][jomini_eventtarget.h:314]: Failed to find 'library_cordoba' from database for link 'building_type' at common/a.txt:81"
+    (tmp_path / "error.log").write_text(line + "\n", encoding="utf-8")
+    messages, _, _ = cli.parse_files([tmp_path / "error.log"])
+    group = next(iter(cli.normalize_messages(messages).values()))
+    assert group["params"] == ["library_cordoba", "building_type"]
+
+
+def test_grep_keeps_continuation_lines(tmp_path, monkeypatch, capsys):
+    (tmp_path / "debug.log").write_text(
+        "[10:00:00][x.cpp:1]: first\n  tdj_detail in a continuation\n[10:00:01][x.cpp:1]: other\n",
+        encoding="utf-8")
+    monkeypatch.setattr(cli, "resolve_logs_dir", lambda cfg: tmp_path)
+    cli.cmd_grep(["tdj_", "--logs", "debug", "--all-sessions"], {})
+    out = capsys.readouterr().out
+    assert "first" in out and "tdj_detail" in out and "other" not in out

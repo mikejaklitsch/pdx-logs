@@ -208,9 +208,6 @@ KNOWN_NOISE = {
 
 SWEEP_LOGS = ["error", "game", "debug", "gui", "database_conflicts"]
 
-# Max non-timestamped continuation lines attached to an unknown-format message
-MAX_CONTINUATION = 8
-
 # The error_log effect writes through this engine file into error.log. The
 # debug_log effect uses the same file (another line) but writes to debug.log.
 SCRIPT_LOG_SOURCE = "jomini_effect_impl.cpp"
@@ -304,7 +301,7 @@ def detect_session_start(logs_dir):
             continue
         anchor_ts = None
         try:
-            with open(p, encoding="utf-8-sig", errors="ignore") as f:
+            with open(p, encoding="utf-8-sig", errors="replace") as f:
                 for line in f:
                     m = TIMESTAMP_RE.match(line)
                     if not m:
@@ -352,28 +349,49 @@ def split_session_files(paths, launch_epoch):
 # Parser
 # ---------------------------------------------------------------------------
 
-def parse_files(paths, mod_filter=None, timeout=None, session_secs=None):
+def new_line_stats():
+    """Where each read line went. read = messages + blank + pre_session + filtered,
+    so the report can prove that no line was dropped."""
+    return {"read": 0, "messages": 0, "blank": 0, "pre_session": 0, "filtered": 0}
+
+
+def parse_files(paths, mod_filter=None, timeout=None, session_secs=None, stats=None):
     """Parse a chronological sequence of log files as one stream.
 
     session_secs: seconds-of-day of the current launch; messages before the
-    first timestamp at/after it are skipped (files entirely from previous
-    sessions should already be excluded via split_session_files).
+    first timestamp at/after it are skipped and counted in stats["pre_session"]
+    (files entirely from previous sessions should already be excluded via
+    split_session_files).
+
+    No line is dropped. A line without a timestamp joins the message before it,
+    or becomes its own message when no message comes before it. stats (from
+    new_line_stats) receives the count of each kind of line.
     """
+    if stats is None:
+        stats = new_line_stats()
     messages = []
     state = State.IDLE
     accum = None
     pending = None
-    pending_continuations = 0
-    raw_line_count = 0
     timed_out = False
     gate_open = session_secs is None
     deadline = time.monotonic() + timeout if timeout else None
 
+    def _new(source, timestamp, msg, path, error_detail="", locs=None):
+        return {"source": source, "timestamp": timestamp,
+                "raw_message": msg, "error_detail": error_detail,
+                "locations": locs or [], "continuation_count": 0,
+                "continuation": [], "file": path.name}
+
     def _emit(msg_dict):
+        lines = 1 + msg_dict["continuation_count"]
         if mod_filter:
-            combined = msg_dict.get("raw_message", "") + " ".join(msg_dict.get("locations", []))
+            combined = (msg_dict.get("raw_message", "") + " ".join(msg_dict.get("locations", []))
+                        + " ".join(msg_dict["continuation"]))
             if mod_filter not in combined:
+                stats["filtered"] += lines
                 return
+        stats["messages"] += lines
         messages.append(msg_dict)
 
     def _flush_accum():
@@ -384,25 +402,28 @@ def parse_files(paths, mod_filter=None, timeout=None, session_secs=None):
         state = State.IDLE
 
     def _flush_pending():
-        nonlocal pending, pending_continuations
+        nonlocal pending
         if pending:
             _emit(pending)
             pending = None
-        pending_continuations = 0
+
+    def _attach(msg, text):
+        msg["continuation_count"] += 1
+        msg["continuation"].append(text)
 
     for path in paths:
         if timed_out:
             break
         try:
-            f = open(path, encoding="utf-8-sig", errors="ignore")
+            f = open(path, encoding="utf-8-sig", errors="replace")
         except OSError as e:
             print(f"WARNING: cannot read {path}: {e}", file=sys.stderr)
             continue
         with f:
             for line in f:
-                raw_line_count += 1
+                stats["read"] += 1
 
-                if deadline and raw_line_count % 5000 == 0 and time.monotonic() > deadline:
+                if deadline and stats["read"] % 5000 == 0 and time.monotonic() > deadline:
                     timed_out = True
                     break
 
@@ -415,26 +436,26 @@ def parse_files(paths, mod_filter=None, timeout=None, session_secs=None):
                     if ts_match and _ts_to_secs(ts_match.group(1)) >= session_secs:
                         gate_open = True
                     else:
+                        stats["pre_session"] += 1
                         continue
 
                 # --- State: SCRIPT_SYSTEM_ERROR ---
                 if state == State.SCRIPT_SYSTEM_ERROR:
                     if ts_match:
                         _flush_accum()
-                    elif stripped.startswith('  Error:'):
-                        accum["error_detail"] = stripped.strip()[len("Error:"):].strip()
-                        accum["raw_message"] += " | " + stripped.strip()
-                        continue
-                    elif stripped.startswith('  Script location:'):
-                        loc = stripped.strip()[len("Script location:"):].strip()
-                        accum["locations"].append(loc)
-                        continue
                     elif stripped.strip() == "":
+                        stats["blank"] += 1
                         _flush_accum()
                         continue
                     else:
                         s = stripped.strip()
-                        if s:
+                        _attach(accum, s)
+                        if s.startswith("Error:"):
+                            accum["error_detail"] = s[len("Error:"):].strip()
+                            accum["raw_message"] += " | " + s
+                        elif s.startswith("Script location:"):
+                            accum["locations"].append(s[len("Script location:"):].strip())
+                        else:
                             accum["locations"].append(s)
                         continue
 
@@ -443,7 +464,7 @@ def parse_files(paths, mod_filter=None, timeout=None, session_secs=None):
                     if ts_match:
                         _flush_accum()
                     else:
-                        accum["continuation_count"] += 1
+                        _attach(accum, stripped)
                         if '" in file:' in stripped:
                             file_match = re.search(r'in file:\s*"([^"]*)"', stripped)
                             if file_match and file_match.group(1):
@@ -453,18 +474,24 @@ def parse_files(paths, mod_filter=None, timeout=None, session_secs=None):
 
                 # --- State: IDLE ---
                 if not ts_match:
-                    # Unknown multi-line format: attach to the previous
-                    # message instead of dropping the line.
                     s = stripped.strip()
-                    if pending and s and pending_continuations < MAX_CONTINUATION:
+                    if not s:
+                        stats["blank"] += 1
+                        continue
+                    if pending:
+                        # Unknown multi-line format: attach to the previous message
+                        _attach(pending, s)
                         pending["raw_message"] += " | " + s
-                        pending_continuations += 1
                         loc_match = LOCATION_RE.search(s)
                         if loc_match:
                             loc = loc_match.group(1)
                             if loc_match.group(2):
                                 loc += ":" + loc_match.group(2)
                             pending["locations"].append(loc)
+                    else:
+                        # Nothing to attach to (the first line of a file, or the
+                        # line after a closed block): the line is a message itself
+                        _emit(_new("untimestamped", "", s, path))
                     continue
 
                 timestamp, source, msg = ts_match.group(1), ts_match.group(2), ts_match.group(3).strip()
@@ -474,12 +501,7 @@ def parse_files(paths, mod_filter=None, timeout=None, session_secs=None):
                     _flush_pending()
                     _flush_accum()
                     state = State.SCRIPT_SYSTEM_ERROR
-                    accum = {
-                        "source": source, "timestamp": timestamp,
-                        "raw_message": msg, "error_detail": "",
-                        "locations": [], "continuation_count": 0,
-                        "file": path.name,
-                    }
+                    accum = _new(source, timestamp, msg, path)
                     continue
 
                 # Detect persistent reader multi-line block
@@ -489,20 +511,10 @@ def parse_files(paths, mod_filter=None, timeout=None, session_secs=None):
                     if '" in file:' in msg:
                         file_match = re.search(r'in file:\s*"([^"]*)"', msg)
                         locs = [file_match.group(1)] if file_match and file_match.group(1) else []
-                        _emit({
-                            "source": source, "timestamp": timestamp,
-                            "raw_message": msg, "error_detail": msg,
-                            "locations": locs, "continuation_count": 0,
-                            "file": path.name,
-                        })
+                        _emit(_new(source, timestamp, msg, path, msg, locs))
                     else:
                         state = State.PERSISTENT_READER
-                        accum = {
-                            "source": source, "timestamp": timestamp,
-                            "raw_message": msg, "error_detail": msg,
-                            "locations": [], "continuation_count": 0,
-                            "file": path.name,
-                        }
+                        accum = _new(source, timestamp, msg, path, msg)
                     continue
 
                 # Single-line message: buffer so unknown continuation lines
@@ -515,17 +527,11 @@ def parse_files(paths, mod_filter=None, timeout=None, session_secs=None):
                     if file_match.group(2):
                         loc += ":" + file_match.group(2)
                     locs.append(loc)
-
-                pending = {
-                    "source": source, "timestamp": timestamp,
-                    "raw_message": msg, "error_detail": "",
-                    "locations": locs, "continuation_count": 0,
-                    "file": path.name,
-                }
+                pending = _new(source, timestamp, msg, path, "", locs)
 
     _flush_pending()
     _flush_accum()
-    return messages, raw_line_count, timed_out
+    return messages, stats["read"], timed_out
 
 
 # ---------------------------------------------------------------------------
@@ -537,6 +543,16 @@ def parse_files(paths, mod_filter=None, timeout=None, session_secs=None):
 _MASK_QUOTED = re.compile(r"(\btype )?('[^']*'|\"[^\"]*\")")
 _MASK_BRACKET = re.compile(r"\[[^\]]*\]")
 _MASK_NUM = re.compile(r"\d+(?:\.\d+)?")
+
+
+def masked_values(text):
+    """The values that _mask_text hides, in order: quoted strings (without a
+    kept type name) and bracket contents."""
+    out = [m.group(2)[1:-1] for m in _MASK_QUOTED.finditer(text) if not m.group(1)]
+    # A bracket that holds a quoted value already gave that value above
+    out += [m.group(0)[1:-1].strip() for m in _MASK_BRACKET.finditer(text)
+            if "'" not in m.group(0) and '"' not in m.group(0)]
+    return [v for v in out if v]
 
 
 def _mask_text(text):
@@ -551,7 +567,7 @@ def normalize_messages(messages):
     """Group parsed messages into normalized pattern buckets."""
     groups = defaultdict(lambda: {
         "pattern_key": None, "severity": "info", "source": "",
-        "instance_count": 0, "params": [], "locations": [],
+        "instance_count": 0, "params": [], "param_counts": {}, "locations": [],
         "examples": [],
     })
 
@@ -576,6 +592,8 @@ def normalize_messages(messages):
                 param = m.groupdict().get("param")
                 if param and param not in g["params"]:
                     g["params"].append(param)
+                if param:
+                    g["param_counts"][param] = g["param_counts"].get(param, 0) + 1
                 for loc in msg["locations"]:
                     if loc and loc not in g["locations"]:
                         g["locations"].append(loc)
@@ -598,6 +616,11 @@ def normalize_messages(messages):
             g["severity"] = severity
             g["source"] = source
             g["instance_count"] += 1
+            # The key hides the values; keep them, so the report names what failed
+            for v in masked_values(text):
+                if v not in g["params"]:
+                    g["params"].append(v)
+                g["param_counts"][v] = g["param_counts"].get(v, 0) + 1
             if len(g["examples"]) < 3:
                 g["examples"].append(msg["raw_message"])
             for loc in msg["locations"]:
@@ -622,6 +645,85 @@ def _guess_severity(text):
     if "warning" in t or "missing" in t:
         return "warning"
     return "info"
+
+
+# The engine logs its "used but never set" and "set but never used" lists at
+# load, and again after each console `run` of an effect file. The pdx-game
+# bridge polls with `run` every 2 seconds while it is awake, so one awake bridge
+# repeats the lists about 30 times a minute (2026-10-19).
+REPEAT_SUFFIXES = (" used but never set", " set but never used")
+
+# The game keeps 5 rotated files. A first kept line later than this after the
+# launch means that rotation deleted the start of the session.
+LOST_START_GRACE = 60
+
+
+def warning_list_repeats(groups):
+    """How many times the engine logged its variable-warning lists: the
+    highest count of one name. 1 is the normal load; more means console runs."""
+    best = 0
+    for g in groups.values():
+        if g["pattern_key"] and g["pattern_key"].endswith(REPEAT_SUFFIXES):
+            best = max([best] + list(g["param_counts"].values()))
+    return best
+
+
+def first_timestamp(path):
+    """Seconds of day of the first timestamped line in a file, or None."""
+    try:
+        with open(path, encoding="utf-8-sig", errors="replace") as f:
+            for line in f:
+                m = TIMESTAMP_RE.match(line)
+                if m:
+                    return _ts_to_secs(m.group(1))
+    except OSError:
+        pass
+    return None
+
+
+def lost_start(files, skipped, session_secs):
+    """The first kept timestamp when rotation deleted the start of the session,
+    else None. A kept file from an older session proves that nothing of this
+    session was deleted."""
+    if session_secs is None or skipped or not files:
+        return None
+    first = first_timestamp(files[0])
+    if first is None:
+        return None
+    # A session that crossed midnight gives a smaller first timestamp
+    gap = (first - session_secs) % 86400
+    return first if gap > LOST_START_GRACE else None
+
+
+def _hms(secs):
+    return f"{secs // 3600:02d}:{secs % 3600 // 60:02d}:{secs % 60:02d}"
+
+
+def line_accounting(stats):
+    """One line that says where every read line went. A gap means a parser bug."""
+    if not stats:
+        return ""
+    placed = stats["messages"] + stats["blank"] + stats["pre_session"] + stats["filtered"]
+    text = (f"Lines: {stats['read']:,} read = {stats['messages']:,} in messages + {stats['blank']:,} blank"
+            f" + {stats['pre_session']:,} before the launch + {stats['filtered']:,} filtered out")
+    if placed != stats["read"]:
+        text += f". MISSING {stats['read'] - placed:,}: a parser bug, report it"
+    return text
+
+
+def notices(meta):
+    """Lines that warn about the log itself, not about the game."""
+    out = []
+    if meta.get("lost_start") is not None:
+        out.append(f"Lost start: rotation deleted the start of this session. The oldest kept line is "
+                   f"{_hms(meta['lost_start'])}; the launch was {_hms(meta['session_secs'])}. "
+                   "Load errors from that span are gone.")
+    reps = meta.get("warning_repeats", 0)
+    if reps > 1:
+        out.append(f"Repeats: the engine logged its variable-warning lists {reps} times. Each console "
+                   "`run` repeats them (an awake pdx-game bridge runs one every 2 s). The counts of "
+                   "the 'never set' and 'never used' groups include the repeats.")
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -705,6 +807,10 @@ def export_report(f, meta, scored, actionable, suppressed, verbose=False):
         f.write(f"**Session:** {meta['session_desc']}\n\n")
     if meta.get("mod_filter"):
         f.write(f"**Filter:** `{meta['mod_filter']}`\n\n")
+    if meta.get("line_stats"):
+        f.write(line_accounting(meta["line_stats"]) + "\n\n")
+    for line in notices(meta):
+        f.write(f"> **Note:** {line}\n\n")
 
     f.write("## Summary\n\n")
     f.write("| Metric | Value |\n|--------|-------|\n")
@@ -773,7 +879,7 @@ def _write_group(f, index, g, verbose):
     f.write("---\n\n")
 
 
-def print_plaintext(meta, scored, actionable, suppressed):
+def print_plaintext(meta, scored, actionable, suppressed, verbose=False):
     total_messages = sum(g["instance_count"] for g in scored)
     suppressed_count = sum(g["instance_count"] for g in suppressed)
 
@@ -788,6 +894,10 @@ def print_plaintext(meta, scored, actionable, suppressed):
     if meta.get("mod_filter"):
         print(f"Filter: {meta['mod_filter']}")
     print(f"Total: {total_messages:,} messages -> {len(scored)} groups ({suppressed_count:,} suppressed)")
+    if meta.get("line_stats"):
+        print(line_accounting(meta["line_stats"]))
+    for line in notices(meta):
+        print("NOTE: " + line)
     print()
 
     for i, g in enumerate(actionable, 1):
@@ -795,14 +905,14 @@ def print_plaintext(meta, scored, actionable, suppressed):
         print(f"  {i}. [{badge}] {_display_key(g['pattern_key'], 120)} ({g['instance_count']:,}x, priority {g['priority']})")
 
         if g["params"]:
-            shown = g["params"][:5]
+            shown = g["params"] if verbose else g["params"][:5]
             param_str = ", ".join(shown)
             if len(g["params"]) > 5:
                 param_str += f" ... (+{len(g['params']) - 5} more)"
             print(f"     values: {param_str}")
 
         if g["locations"]:
-            shown = g["locations"][:3]
+            shown = g["locations"] if verbose else g["locations"][:3]
             loc_str = ", ".join(shown)
             if len(g["locations"]) > 3:
                 loc_str += f" ... (+{len(g['locations']) - 3} more)"
@@ -823,6 +933,8 @@ def export_json_report(output_path, meta, scored):
         "raw_line_count": meta["raw_line_count"],
         "total_messages": sum(g["instance_count"] for g in scored),
         "timed_out": meta.get("timed_out", False),
+        "line_stats": meta.get("line_stats"),
+        "notices": notices(meta),
         "groups": scored,
     }
     with open(output_path, "w", encoding="utf-8") as f:
@@ -853,8 +965,9 @@ def _analyze_one(logs_dir, name, args):
         return None
     files, skipped, session_secs, session_desc = _session_scope(
         logs_dir, paths, args.all_sessions)
+    stats = new_line_stats()
     messages, raw_line_count, timed_out = parse_files(
-        files, args.filter, timeout=args.timeout, session_secs=session_secs)
+        files, args.filter, timeout=args.timeout, session_secs=session_secs, stats=stats)
     groups = normalize_messages(messages)
     scored, actionable, suppressed = score_and_split(
         groups, args.prefixes, no_suppress=args.no_suppress)
@@ -862,6 +975,10 @@ def _analyze_one(logs_dir, name, args):
         "label": label, "files": files, "skipped": skipped,
         "session_desc": session_desc, "raw_line_count": raw_line_count,
         "timed_out": timed_out, "mod_filter": args.filter,
+        "session_secs": session_secs,
+        "lost_start": lost_start(files, skipped, session_secs),
+        "warning_repeats": warning_list_repeats(groups),
+        "line_stats": stats,
     }
     return meta, scored, actionable, suppressed
 
@@ -901,7 +1018,7 @@ def cmd_analyze(argv, cfg):
     parser.add_argument("-p", "--plain", action="store_true",
                         help="Plaintext summary to stdout (for LLM consumption)")
     parser.add_argument("-v", "--verbose", action="store_true",
-                        help="Full parameter lists, no truncation")
+                        help="Full value and location lists, no truncation (markdown and -p)")
     parser.add_argument("--json", action="store_true",
                         help="Output JSON instead of markdown")
     parser.add_argument("--no-rotation", action="store_true",
@@ -926,7 +1043,7 @@ def cmd_analyze(argv, cfg):
               file=sys.stderr)
 
     if args.plain:
-        print_plaintext(meta, scored, actionable, suppressed)
+        print_plaintext(meta, scored, actionable, suppressed, verbose=args.verbose)
     elif args.json:
         output_path = args.output or str(Path.cwd() / f"{meta['label']}_analysis.json")
         export_json_report(output_path, meta, scored)
@@ -983,7 +1100,7 @@ def cmd_sweep(argv, cfg):
                 out.write("\n\n")
             else:
                 print("=" * 70)
-                print_plaintext(meta, scored, actionable, suppressed)
+                print_plaintext(meta, scored, actionable, suppressed, verbose=args.verbose)
     finally:
         if out:
             out.close()
@@ -1022,24 +1139,38 @@ def cmd_grep(argv, cfg):
         gate_open = session_secs is None
         for path in files:
             try:
-                f = open(path, encoding="utf-8-sig", errors="ignore")
+                f = open(path, encoding="utf-8-sig", errors="replace")
             except OSError as e:
                 print(f"WARNING: cannot read {path}: {e}", file=sys.stderr)
                 continue
+            # A line without a timestamp belongs to the message before it. The
+            # message matches when any of its lines holds the prefix, and the
+            # output shows all of its lines.
+            current = None
+
+            def _keep(entry):
+                if entry and args.prefix in entry[3]:
+                    entries.append(entry)
+
             with f:
                 for line in f:
                     total_lines += 1
-                    m = TIMESTAMP_RE.match(line.rstrip("\n\r"))
-                    if not m:
-                        continue
+                    stripped = line.rstrip("\n\r")
+                    m = TIMESTAMP_RE.match(stripped)
                     if not gate_open:
-                        if _ts_to_secs(m.group(1)) >= session_secs:
+                        if m and _ts_to_secs(m.group(1)) >= session_secs:
                             gate_open = True
                         else:
                             continue
-                    msg = m.group(3).strip()
-                    if args.prefix in msg:
-                        entries.append((_ts_to_secs(m.group(1)), m.group(1), path.name, msg))
+                    if m:
+                        _keep(current)
+                        current = (_ts_to_secs(m.group(1)), m.group(1), path.name, m.group(3).strip())
+                    elif stripped.strip():
+                        if current is None:
+                            current = (0, "--:--:--", path.name, stripped)
+                        else:
+                            current = current[:3] + (current[3] + "\n    " + stripped,)
+            _keep(current)
 
     entries.sort(key=lambda e: e[0])
     shown = entries[-args.limit:] if args.limit else entries

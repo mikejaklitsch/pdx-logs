@@ -25,7 +25,7 @@ pdx-logs error -p                 # plaintext summary to stdout (compact, good f
 pdx-logs error -p -f sul_         # only messages containing "sul_"
 pdx-logs error --all-sessions     # include previous sessions (default is current session only)
 pdx-logs error --no-rotation      # just error.log, skip error.N.log
-pdx-logs error -v                 # full parameter lists, no truncation
+pdx-logs error -v                 # full value and location lists, no truncation (also with -p)
 pdx-logs error --no-suppress      # include known engine noise in the main section
 pdx-logs error --json             # machine-readable JSON output
 pdx-logs game -p -t 10            # analyze game.log with a 10 second timeout
@@ -53,10 +53,12 @@ Exit codes: 0 clean, 1 error-severity findings present, 2 tool failure. An exit 
 
 1. **Rotation stitching.** `pdx-logs error` resolves `error.5.log` through `error.log` and parses them as one chronological stream. The engine rotates at about 1MB, so a single session's errors routinely span several files. Reading only `error.log` misses most of them, including startup validation errors, which fire first and rotate out first.
 2. **Session scoping.** The most recent game launch is detected from the "Exe Git Version" line in `setup.log`, with the first line of `debug.log` as fallback. Files last written before the launch are skipped whole; within files that span the boundary, messages before the launch timestamp are gated out. `--all-sessions` disables the gate.
-3. **Multi-line parsing.** A state machine accumulates multi-line error blocks before pattern matching. Lines in unknown multi-line formats attach to the preceding message instead of being dropped.
-4. **Normalization.** 58 patterns match parametric error messages and group them by root cause, so a thousand "Missing Icon for Modifier : X" lines become one group with a parameter list. Matching keys on the engine source file name only, not its line number, so engine patches do not degrade categorization. Unmatched messages are generalized by masking numbers, quoted strings, and bracketed values before grouping.
+3. **Multi-line parsing.** A state machine accumulates multi-line error blocks before pattern matching. Lines in unknown multi-line formats attach to the preceding message, with no limit. A line with no message before it becomes a message of its own (source `untimestamped`).
+   **No line is dropped.** Every report prints `Lines: N read = messages + blank + before the launch + filtered out`. If the sum falls short, the line says MISSING: that is a parser bug. Bytes that are not UTF-8 show as U+FFFD instead of disappearing. `grep` matches a message on any of its lines and prints all of them.
+4. **Normalization.** 58 patterns match parametric error messages and group them by root cause, so a thousand "Missing Icon for Modifier : X" lines become one group with a parameter list. Matching keys on the engine source file name only, not its line number, so engine patches do not degrade categorization. Unmatched messages are generalized by masking numbers, quoted strings, and bracketed values before grouping. The masked strings become the group's values, so the report names what failed.
 5. **Scoring.** Groups are ranked by severity and instance count. Errors mentioning your mod prefixes get a boost. A line that mod script wrote with the `error_log` effect is always an error, whatever its text says, and groups under an `error_log:` key. A quoted engine type name, as in "wanted context of type 'Pop'", stays in the group key.
 6. **Noise suppression.** Known engine-level spam is collapsed into its own section.
+7. **Log notices.** `Repeats` counts how often the engine logged its variable-warning lists. Each console `run` repeats them, so a high count points at a polling tool such as an awake pdx-game bridge. `Lost start` warns when rotation deleted the start of the session (the game keeps 5 rotated files).
 
 ## Configuration
 
